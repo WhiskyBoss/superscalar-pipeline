@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>亂序執行視覺化 Superscalar OoO Pipeline</title>
+<style>
+:root{--bg:#0f1420;--card:#1a2233;--ink:#e8edf7;--mut:#9fb0c9;--acc:#ffb454;--ok:#3ddc84;--bad:#ff6b6b;--line:#2c3a55;--blue:#5ec8ff}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header,main,footer{max-width:1120px;margin:auto;padding:16px}h1{font-size:1.55rem;margin:.2em 0}.sub{color:var(--mut)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin:14px 0}
+label{display:block;font-size:.88rem;color:var(--mut);margin:8px 0 4px}
+select,input,textarea,button{font:inherit;border-radius:9px;border:1px solid var(--line);background:#101827;color:var(--ink);padding:9px 11px;width:100%}
+textarea{min-height:190px;font-family:ui-monospace,monospace;font-size:.92rem}
+button{background:var(--acc);color:#1a1200;font-weight:700;border:0;cursor:pointer;width:auto;padding:10px 16px}
+button.ghost{background:#26334d;color:var(--ink)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:end}.row>*{flex:1 1 130px}.row>.btn{flex:0 0 auto}
+table{width:100%;border-collapse:collapse;font-size:.88rem}th,td{padding:6px 7px;border-bottom:1px solid var(--line);text-align:left;font-family:ui-monospace,monospace}
+th{font-family:inherit;color:var(--mut)}
+.stats{display:flex;gap:18px;flex-wrap:wrap}.stat b{font-size:1.45rem;color:var(--acc);display:block}
+.chips{display:flex;gap:6px;flex-wrap:wrap}.chip{border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-family:ui-monospace,monospace;font-size:.85rem}
+.chip.ready{border-color:var(--ok);color:var(--ok)}.chip.wait{color:var(--mut)}
+.log{font-family:ui-monospace,monospace;font-size:.83rem;color:var(--mut);max-height:170px;overflow:auto;white-space:pre-wrap}
+.pipe{display:flex;gap:4px;flex-wrap:wrap;align-items:center;font-weight:700}.pipe span{background:#26334d;border-radius:8px;padding:5px 9px}.pipe i{color:var(--acc);font-style:normal}
+.done{color:var(--ok)}.flush{color:var(--bad)}footer{color:var(--mut);font-size:.85rem}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:14px}@media(max-width:760px){.cols{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+<h1>⚙️ 亂序執行（Out-of-Order）視覺化</h1>
+<p class="sub">真實的 cycle-level 模擬：暫存器重新命名（renaming）消除 WAR/WAW 假相依、Reservation Station 等待運算元、ROB 保證依序 commit。一步一步看指令如何亂序執行、依序退休。</p>
+<div class="pipe"><span>Fetch</span><i>→</i><span>Decode / Rename</span><i>→</i><span>Dispatch</span><i>→</i><span>Issue</span><i>→</i><span>Execute</span><i>→</i><span>Writeback</span><i>→</i><span>Commit</span></div>
+</header>
+<main>
+<section class="card">
+<h2>1️⃣ 程式與硬體設定</h2>
+<div class="row">
+<div><label for="preset">預設程式</label><select id="preset">
+<option value="chain">相依鏈 Dependency Chain（RAW 鎖死 IPC）</option>
+<option value="ilp">ILP 豐富迴圈展開（獨立運算）</option>
+<option value="memory">記憶體瓶頸 Memory Bottleneck（多 Load）</option>
+<option value="branch">分支誤預測 Flush（迴圈）</option>
+<option value="custom">自訂程式（下方編輯器）</option>
+</select></div>
+<div><label for="width">發射寬度 Width：<span id="widthVal">2</span></label><input id="width" type="range" min="1" max="4" value="2"></div>
+<div><label for="rob">ROB 大小：<span id="robVal">16</span></label><input id="rob" type="range" min="4" max="32" step="4" value="16"></div>
+</div>
+<div class="row">
+<div><label for="alu">ALU 單元：<span id="aluVal">2</span></label><input id="alu" type="range" min="1" max="4" value="2"></div>
+<div><label for="mul">乘法單元：<span id="mulVal">1</span></label><input id="mul" type="range" min="1" max="3" value="1"></div>
+<div><label for="mem">Load/Store 單元：<span id="memVal">1</span></label><input id="mem" type="range" min="1" max="3" value="1"></div>
+<div><label for="br">分支單元：<span id="brVal">1</span></label><input id="br" type="range" min="1" max="2" value="1"></div>
+</div>
+<label for="program">組合語言（ADD/SUB/MUL/AND/OR Rd,Rs,Rt；ADDI Rd,Rs,imm；LOAD Rd,[addr]；STORE [addr],Rs；BEQ/BNE Rs,Rt,label；NOP；標籤以冒號結尾）</label>
+<textarea id="program" spellcheck="false"></textarea>
+<div class="row" style="margin-top:12px">
+<div class="btn"><button id="resetBtn">↺ 載入 / 重置</button></div>
+<div class="btn"><button id="stepBtn">⏭ 單步 Cycle</button></div>
+<div class="btn"><button id="runBtn">▶▶ 執行到結束</button></div>
+</div>
+<p id="error" class="flush"></p>
+<div class="stats">
+<div class="stat">Cycle<b id="stCycle">0</b></div>
+<div class="stat">已 Commit<b id="stCommit">0</b></div>
+<div class="stat">IPC<b id="stIpc">—</b></div>
+<div class="stat">Flush 次數<b id="stFlush">0</b></div>
+<div class="stat">被 Flush 指令<b id="stFlushed">0</b></div>
+<div class="stat">Dispatch 停頓<b id="stStall">0</b></div>
+</div>
+</section>
+
+<section class="card">
+<h2>2️⃣ 機器狀態</h2>
+<div class="cols">
+<div><h3>Reorder Buffer（ROB，依序 commit）</h3><div style="overflow-x:auto"><table><thead><tr><th>#</th><th>指令</th><th>目的</th><th>狀態</th><th>結果</th></tr></thead><tbody id="robBody"></tbody></table></div></div>
+<div><h3>Reservation Stations / 執行中</h3><div style="overflow-x:auto"><table><thead><tr><th>#</th><th>指令</th><th>等待的物理暫存器</th><th>狀態</th></tr></thead><tbody id="rsBody"></tbody></table></div></div>
+</div>
+<h3>暫存器重新命名表（Architectural → Physical）</h3>
+<div class="chips" id="renameChips"></div>
+<h3>架構暫存器 / 記憶體（已 commit 的值）</h3>
+<div class="chips" id="regChips"></div>
+<p class="sub" id="memView"></p>
+<h3>Fetch Queue（投機抓取中）</h3>
+<div class="chips" id="fetchChips"></div>
+</section>
+
+<section class="card">
+<h2>3️⃣ 指令時間軸與事件</h2>
+<div style="overflow-x:auto"><table><thead><tr><th>#</th><th>指令</th><th>Fetch</th><th>Dispatch</th><th>Issue</th><th>Writeback</th><th>Commit</th><th>結局</th></tr></thead><tbody id="timelineBody"></tbody></table></div>
+<h3>事件紀錄</h3><div class="log" id="log"></div>
+<h3>靜態相依分析（程式順序）</h3>
+<p class="sub">RAW 是真相依，必須等待；WAR/WAW 是假相依，renaming 後可消除。</p>
+<div class="log" id="deps"></div>
+</section>
+
+<section class="card">
+<h2>📚 簡化說明（誠實標示）</h2>
+<ul>
+<li>分支一律預測 Not-Taken（fall-through 投機執行）；實際 Taken 時在 writeback 觸發 flush，回復 rename 表並重新導向 fetch。</li>
+<li>Fetch / Dispatch / Commit 共用同一寬度；功能單元為 pipelined（每 cycle 可 issue 至多單元數條），延遲：ALU/Branch 1、MUL 3、LOAD 3（假設 L1 hit）、STORE 2 cycles。</li>
+<li>STORE 在 execute 完成時寫入記憶體（真實機器在 commit 時寫）；LOAD 採保守策略：等所有較舊 STORE 執行完才 issue。</li>
+<li>無 cache miss、TLB、例外/中斷、store-to-load forwarding、分支預測器與取指對齊限制；物理暫存器池大小 = 8 + ROB 大小。</li>
+<li>每 cycle 依 Commit → Writeback → Issue → Dispatch → Fetch 順序推進，指令不會在同一 cycle 跨兩個階段。</li>
+</ul>
+</section>
+</main>
+<footer>免責聲明：本頁為教育用途的模擬器，微架構為教科書級簡化模型，不代表任何真實處理器的行為或效能。所有運算皆在本機瀏覽器執行。</footer>
+
+<script>
+"use strict";
+const LATENCY={ALU:1,MUL:3,MEM_LOAD:3,MEM_STORE:2,BR:1};
+function fuType(op){if(op==="MUL")return"MUL";if(op==="LOAD"||op==="STORE")return"MEM";if(op==="BEQ"||op==="BNE")return"BR";return"ALU";}
+function latency(op){if(op==="MUL")return 3;if(op==="LOAD")return 3;if(op==="STORE")return 2;return 1;}
+
+const PRESETS={
+chain:{label:"相依鏈",text:
+`; 每條指令都等上一條的結果 (RAW chain)
+ADDI R1, R0, 1
+ADD  R2, R1, R1
+ADD  R3, R2, R2
+MUL  R4, R3, R3
+ADD  R5, R4, R1
+ADD  R6, R5, R5
+SUB  R7, R6, R2
+ADD  R1, R7, R7`},
+ilp:{label:"ILP 豐富",text:
+`; 四條獨立的運算鏈交錯，寬機器能吃滿 ILP
+ADDI R1, R0, 3
+ADDI R2, R0, 4
+ADDI R3, R0, 5
+ADDI R4, R0, 6
+MUL  R5, R1, R2
+MUL  R6, R3, R4
+ADD  R7, R1, R3
+ADD  R1, R2, R4
+ADD  R2, R5, R6
+ADD  R3, R7, R1
+MUL  R4, R2, R3
+ADD  R5, R4, R2`},
+memory:{label:"記憶體瓶頸",text:
+`; 大量獨立 Load 搶 MEM 單元，ALU 閒置
+LOAD R1, [0]
+LOAD R2, [1]
+LOAD R3, [2]
+LOAD R4, [3]
+LOAD R5, [4]
+LOAD R6, [5]
+ADD  R7, R1, R2
+ADD  R1, R3, R4
+ADD  R2, R5, R6
+ADD  R3, R7, R1
+STORE [10], R3
+LOAD R4, [10]
+ADD  R5, R4, R2`},
+branch:{label:"分支 Flush",text:
+`; 預測 Not-Taken，但迴圈前兩圈 Taken
+; 投機抓的 ADD 會被 flush 掉
+ADDI R1, R0, 0
+ADDI R3, R0, 3
+loop: ADD  R1, R1, R3
+ADDI R3, R3, -1
+BNE  R3, R0, loop
+ADD  R2, R1, R1
+ADD  R4, R2, R1
+STORE [20], R4`}
+};
+
+/* ---------- parser ---------- */
+function parseProgram(text){
+  const instructions=[],labels={};
+  const lines=String(text).split(/\n/);
+  for(let raw of lines){
+    let line=raw.split(";")[0].trim();if(!line)continue;
+    let m;
+    while((m=line.match(/^([A-Za-z_]\w*):\s*(.*)$/))){labels[m[1]]=instructions.length;line=m[2].trim();if(!line)break;}
+    if(!line)continue;
+    const mm=line.match(/^([A-Za-z]+)\s*(.*)$/);if(!mm)throw new Error("無法解析: "+raw);
+    const op=mm[1].toUpperCase();
+    const args=mm[2]?mm[2].split(",").map(s=>s.trim()):[];
+    const reg=s=>{const r=String(s).match(/^R([0-7])$/i);if(!r)throw new Error("壞暫存器: "+s+"（僅 R0-R7）");return +r[1];};
+    const imm=s=>{const v=parseInt(s,10);if(Number.isNaN(v))throw new Error("壞立即值: "+s);return v;};
+    const addr=s=>{const a=String(s).match(/^\[(-?\d+)\]$/);if(!a)throw new Error("壞位址: "+s+"（格式 [addr]）");return +a[1];};
+    const ins={op,text:line,pc:instructions.length,dest:null,srcs:[],imm:null,addr:null,label:null};
+    if(["ADD","SUB","MUL","AND","OR"].includes(op)){ins.dest=reg(args[0]);ins.srcs=[reg(args[1]),reg(args[2])];}
+    else if(op==="ADDI"){ins.dest=reg(args[0]);ins.srcs=[reg(args[1])];ins.imm=imm(args[2]);}
+    else if(op==="LOAD"){ins.dest=reg(args[0]);ins.addr=addr(args[1]);}
+    else if(op==="STORE"){ins.addr=addr(args[0]);ins.srcs=[reg(args[1])];}
+    else if(op==="BEQ"||op==="BNE"){ins.srcs=[reg(args[0]),reg(args[1])];ins.label=args[2];}
+    else if(op==="NOP"){}
+    else throw new Error("未知指令: "+op);
+    instructions.push(ins);
+  }
+  for(const ins of instructions)if(ins.label!=null){
+    if(!(ins.label in labels))throw new Error("未知標籤: "+ins.label);
+    ins.target=labels[ins.label];}
+  return{instructions,labels};
+}
+function analyzeDeps(program){
+  const prog=typeof program==="string"?parseProgram(program):program;
+  const lastWriter={},lastReaders={},deps=[];
+  prog.instructions.forEach((ins,i)=>{
+    ins.srcs.forEach(r=>{if(lastWriter[r]!=null)deps.push({type:"RAW",from:lastWriter[r],to:i,reg:"R"+r});});
+    if(ins.dest!=null){
+      if(lastWriter[ins.dest]!=null)deps.push({type:"WAW",from:lastWriter[ins.dest],to:i,reg:"R"+ins.dest});
+      (lastReaders[ins.dest]||[]).forEach(rd=>{if(rd!==lastWriter[ins.dest])deps.push({type:"WAR",from:rd,to:i,reg:"R"+ins.dest});});
+    }
+    ins.srcs.forEach(r=>{(lastReaders[r]=lastReaders[r]||[]).push(i);});
+    if(ins.dest!=null){lastWriter[ins.dest]=i;lastReaders[ins.dest]=[];}
+  });
+  return deps;
+}
+
+/* ---------- simulator ---------- */
+function createSim(text,config){
+  const cfg=Object.assign({width:2,robSize:16,alu:2,mul:1,mem:1,br:1},config||{});
+  const prog=parseProgram(text);
+  const physCount=8+cfg.robSize;
+  const phys=Array.from({length:physCount},(_,i)=>({id:i,value:0,ready:true}));
+  const archRegs=[0,10,3,5,2,0,0,0];
+  const rename=archRegs.map((v,i)=>{phys[i].value=v;return i;});
+  const freeList=[];for(let i=physCount-1;i>=8;i--)freeList.push(i);
+  return{
+    cfg,prog,cycle:0,pc:0,seq:0,fetchQueue:[],rob:[],rs:[],executing:[],
+    phys,archRegs,rename,freeList,
+    memory:Array.from({length:32},(_,i)=>i*7+3),
+    committed:0,flushes:0,flushedCount:0,stallCycles:0,finished:false,
+    history:[],log:[]
+  };
+}
+function computeResult(sim,e){
+  const v=e.srcPhys.map(p=>sim.phys[p].value);
+  switch(e.op){
+    case "ADD":return v[0]+v[1];case "SUB":return v[0]-v[1];case "MUL":return v[0]*v[1];
+    case "AND":return v[0]&v[1];case "OR":return v[0]|v[1];
+    case "ADDI":return v[0]+e.imm;
+    case "LOAD":return sim.memory[((e.addr%32)+32)%32];
+    case "STORE":return v[0];
+    case "BEQ":return v[0]===v[1]?1:0;case "BNE":return v[0]!==v[1]?1:0;
+    default:return 0;
+  }
+}
+function flushYounger(sim,branchEntry,events){
+  const victims=sim.rob.filter(e=>e.seq>branchEntry.seq);
+  const fetchVictims=sim.fetchQueue.slice();
+  victims.forEach(e=>{e.state="flushed";e.outcome="flushed";
+    if(e.destPhys!=null){sim.phys[e.destPhys].ready=false;sim.freeList.push(e.destPhys);}});
+  fetchVictims.forEach(e=>{e.state="flushed";e.outcome="flushed";});
+  sim.rob=sim.rob.filter(e=>e.seq<=branchEntry.seq);
+  sim.rs=sim.rs.filter(e=>e.seq<=branchEntry.seq);
+  sim.executing=sim.executing.filter(x=>x.entry.seq<=branchEntry.seq);
+  sim.fetchQueue=[];
+  sim.rename=branchEntry.renameSnapshot.slice();
+  sim.pc=branchEntry.target;
+  sim.flushes++;sim.flushedCount+=victims.length+fetchVictims.length;
+  events.push("⚡ FLUSH：分支 #"+branchEntry.seq+" Taken（預測 Not-Taken），丟棄 "+
+    (victims.length+fetchVictims.length)+" 條投機指令，PC → "+branchEntry.target);
+}
+function step(sim){
+  if(sim.finished)return[];
+  sim.cycle++;const events=[];const c=sim.cycle;
+  /* 1. Commit (in order, up to width) */
+  let n=0;
+  while(sim.rob.length&&sim.rob[0].state==="done"&&n<sim.cfg.width){
+    const e=sim.rob.shift();e.state="committed";e.outcome="committed";e.times.commit=c;n++;
+    if(e.dest!=null&&e.dest!==0)sim.archRegs[e.dest]=e.result;
+    if(e.dest===0)sim.archRegs[0]=0;
+    if(e.prevPhys!=null)sim.freeList.push(e.prevPhys);
+    sim.committed++;events.push("commit #"+e.seq+" "+e.text);
+  }
+  /* 2. Writeback: advance execution */
+  const completing=[];
+  sim.executing.forEach(x=>{x.remaining--;if(x.remaining<=0)completing.push(x.entry);});
+  sim.executing=sim.executing.filter(x=>x.remaining>0);
+  completing.sort((a,b)=>a.seq-b.seq);
+  for(const e of completing){
+    if(e.state==="flushed")continue;
+    e.result=computeResult(sim,e);e.state="done";e.times.writeback=c;
+    if(e.op==="STORE")sim.memory[((e.addr%32)+32)%32]=e.result;
+    if(e.destPhys!=null){sim.phys[e.destPhys].value=e.dest===0?0:e.result;sim.phys[e.destPhys].ready=true;}
+    events.push("writeback #"+e.seq+" "+e.text+" = "+e.result);
+    if((e.op==="BEQ"||e.op==="BNE")&&e.result===1&&e.target!==e.pc+1){
+      flushYounger(sim,e,events);
+    }
+  }
+  /* 3. Issue from RS (oldest ready first, FU slots per cycle) */
+  const slots={ALU:sim.cfg.alu,MUL:sim.cfg.mul,MEM:sim.cfg.mem,BR:sim.cfg.br};
+  const sorted=[...sim.rs].sort((a,b)=>a.seq-b.seq);
+  for(const e of sorted){
+    const fu=fuType(e.op);if(slots[fu]<=0)continue;
+    if(!e.srcPhys.every(p=>sim.phys[p].ready))continue;
+    if(e.op==="LOAD"&&sim.rob.some(o=>o.seq<e.seq&&o.op==="STORE"&&o.state!=="done"&&o.state!=="committed"))continue;
+    slots[fu]--;sim.rs.splice(sim.rs.indexOf(e),1);
+    e.state="executing";e.times.issue=c;
+    sim.executing.push({entry:e,remaining:latency(e.op),fu});
+    events.push("issue #"+e.seq+" "+e.text+" → "+fu);
+  }
+  /* 4. Dispatch + rename */
+  let dispatched=0,blocked=false;
+  while(sim.fetchQueue.length&&dispatched<sim.cfg.width){
+    const f=sim.fetchQueue[0];
+    if(sim.rob.length>=sim.cfg.robSize){blocked=true;break;}
+    if(f.dest!=null&&!sim.freeList.length){blocked=true;break;}
+    sim.fetchQueue.shift();dispatched++;
+    const e=f;e.state="dispatched";e.times.dispatch=c;
+    e.srcPhys=e.srcs.map(r=>sim.rename[r]);
+    e.renameSnapshot=sim.rename.slice();
+    if(e.dest!=null){
+      e.prevPhys=sim.rename[e.dest];
+      e.destPhys=sim.freeList.pop();
+      sim.phys[e.destPhys].ready=false;sim.phys[e.destPhys].value=0;
+      sim.rename[e.dest]=e.destPhys;
+    }
+    sim.rob.push(e);sim.rs.push(e);
+    events.push("dispatch #"+e.seq+" "+e.text+(e.dest!=null?"  (R"+e.dest+"→P"+e.destPhys+")":""));
+  }
+  if(blocked&&sim.fetchQueue.length){sim.stallCycles++;events.push("⏸ dispatch 停頓（ROB 滿或無空閒物理暫存器）");}
+  /* 5. Fetch (predict not-taken: fall through) */
+  let fetched=0;
+  while(sim.pc<sim.prog.instructions.length&&fetched<sim.cfg.width){
+    const ins=sim.prog.instructions[sim.pc];
+    const e=Object.assign({},ins,{seq:sim.seq++,state:"fetched",outcome:"pending",
+      srcPhys:[],destPhys:null,prevPhys:null,result:null,times:{fetch:c}});
+    sim.fetchQueue.push(e);sim.history.push(e);sim.pc++;fetched++;
+    events.push("fetch #"+e.seq+" "+e.text);
+  }
+  if(sim.pc>=sim.prog.instructions.length&&!sim.fetchQueue.length&&!sim.rob.length){
+    sim.finished=true;events.push("🏁 完成："+sim.committed+" 條指令 / "+sim.cycle+" cycles，IPC="+
+      (sim.cycle?(sim.committed/sim.cycle).toFixed(2):"—"));
+  }
+  events.forEach(ev=>sim.log.push("c"+c+"  "+ev));
+  return events;
+}
+function runToEnd(sim,maxCycles){
+  maxCycles=maxCycles||10000;let guard=0;
+  while(!sim.finished&&guard++<maxCycles)step(sim);
+  return{finished:sim.finished,cycles:sim.cycle,committed:sim.committed,
+    ipc:sim.cycle?sim.committed/sim.cycle:0,flushes:sim.flushes,flushedCount:sim.flushedCount,
+    stallCycles:sim.stallCycles,archRegs:sim.archRegs.slice(),memory:sim.memory.slice()};
+}
+
+/* ---------- UI ---------- */
+const $=id=>document.getElementById(id);
+let sim=null;
+function readCfg(){return{width:+$("width").value,robSize:+$("rob").value,alu:+$("alu").value,
+  mul:+$("mul").value,mem:+$("mem").value,br:+$("br").value};}
+function reset(){
+  $("error").textContent="";
+  try{sim=createSim($("program").value,readCfg());}
+  catch(e){$("error").textContent="程式錯誤："+e.message;sim=null;return;}
+  const deps=analyzeDeps(sim.prog);
+  $("deps").textContent=deps.length?deps.map(d=>d.type+"：指令 "+d.from+" → "+d.to+"（"+d.reg+"）"+
+    (d.type==="RAW"?" 真相依":" 假相依，renaming 消除")).join("\n"):"（無相依）";
+  render();
+}
+function render(){
+  if(!sim)return;
+  $("stCycle").textContent=sim.cycle;$("stCommit").textContent=sim.committed;
+  $("stIpc").textContent=sim.cycle?(sim.committed/sim.cycle).toFixed(2):"—";
+  $("stFlush").textContent=sim.flushes;$("stFlushed").textContent=sim.flushedCount;
+  $("stStall").textContent=sim.stallCycles;
+  $("robBody").innerHTML=sim.rob.map(e=>"<tr><td>#"+e.seq+"</td><td>"+e.text+"</td><td>"+
+    (e.dest!=null?"R"+e.dest+"→P"+e.destPhys:"—")+"</td><td>"+e.state+"</td><td>"+
+    (e.result==null?"—":e.result)+"</td></tr>").join("")||"<tr><td colspan=5>（空）</td></tr>";
+  const rsRows=sim.rs.map(e=>{const wait=e.srcPhys.filter(p=>!sim.phys[p].ready);
+    return"<tr><td>#"+e.seq+"</td><td>"+e.text+"</td><td>"+(wait.length?wait.map(p=>"P"+p).join(", "):"全部就緒 ✓")+
+    "</td><td>等待 issue</td></tr>";});
+  const exRows=sim.executing.map(x=>"<tr><td>#"+x.entry.seq+"</td><td>"+x.entry.text+
+    "</td><td>—</td><td>執行中 "+x.fu+"（剩 "+x.remaining+" cycle）</td></tr>");
+  $("rsBody").innerHTML=(rsRows.concat(exRows).join(""))||"<tr><td colspan=4>（空）</td></tr>";
+  $("renameChips").innerHTML=sim.rename.map((p,r)=>"<span class='chip "+(sim.phys[p].ready?"ready":"wait")+
+    "'>R"+r+" → P"+p+(sim.phys[p].ready?" = "+sim.phys[p].value:"（未就緒）")+"</span>").join("");
+  $("regChips").innerHTML=sim.archRegs.map((v,r)=>"<span class='chip'>R"+r+" = "+v+"</span>").join("");
+  $("memView").textContent="Memory[0..11] = "+sim.memory.slice(0,12).join(", ")+" … Memory[20] = "+sim.memory[20];
+  $("fetchChips").innerHTML=sim.fetchQueue.map(e=>"<span class='chip'>#"+e.seq+" "+e.text+"</span>").join("")||"<span class='sub'>（空）</span>";
+  $("timelineBody").innerHTML=sim.history.slice(-40).map(e=>"<tr><td>#"+e.seq+"</td><td>"+e.text+"</td><td>"+
+    (e.times.fetch||"—")+"</td><td>"+(e.times.dispatch||"—")+"</td><td>"+(e.times.issue||"—")+"</td><td>"+
+    (e.times.writeback||"—")+"</td><td>"+(e.times.commit||"—")+"</td><td class='"+
+    (e.outcome==="committed"?"done":e.outcome==="flushed"?"flush":"")+"'>"+e.outcome+"</td></tr>").join("");
+  $("log").textContent=sim.log.slice(-80).join("\n");
+  $("log").scrollTop=$("log").scrollHeight;
+}
+$("preset").addEventListener("change",()=>{const p=$("preset").value;
+  if(PRESETS[p])$("program").value=PRESETS[p].text;reset();});
+[["width","widthVal"],["rob","robVal"],["alu","aluVal"],["mul","mulVal"],["mem","memVal"],["br","brVal"]]
+ .forEach(([a,b])=>{$(a).addEventListener("input",()=>{$(b).textContent=$(a).value;});$(a).addEventListener("change",reset);});
+$("resetBtn").addEventListener("click",reset);
+$("stepBtn").addEventListener("click",()=>{if(sim){step(sim);render();}});
+$("runBtn").addEventListener("click",()=>{if(sim){runToEnd(sim);render();}});
+$("program").value=PRESETS.chain.text;
+reset();
+
+window.__app={parseProgram,analyzeDeps,createSim,step,runToEnd,PRESETS,fuType,latency,
+  getState:()=>sim?{cycle:sim.cycle,committed:sim.committed,finished:sim.finished,
+    ipc:sim.cycle?sim.committed/sim.cycle:0,flushes:sim.flushes,archRegs:sim.archRegs.slice()}:null};
+</script>
+</body>
+</html>
